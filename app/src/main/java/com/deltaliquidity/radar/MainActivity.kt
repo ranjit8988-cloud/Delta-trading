@@ -159,6 +159,10 @@ private fun analyse(candles: List<Candle>, trades: JSONArray): Analysis {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+        }
+        startForegroundService(android.content.Intent(this, ScannerService::class.java))
         setContent { RadarApp() }
     }
 }

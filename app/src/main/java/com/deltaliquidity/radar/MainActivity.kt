@@ -103,26 +103,29 @@ private object Api {
 private fun f(v: Double) = String.format(Locale.US, "%.6g", v)
 private fun clock() = SimpleDateFormat("dd MMM HH:mm", Locale.US).format(Date())
 
-private const val DAYS = 90
+private const val DAYS = 180
 private const val FEE = 0.00059  // per side, assumed: 0.05% taker + 18% GST
 
-// same entry rules as the live scanner
-private fun backtest(symbol: String): String {
-    val m15 = Api.history(symbol, "15m", 900, DAYS)
-    val m5 = Api.history(symbol, "5m", 300, DAYS)
+// entry candles on a small timeframe, support/resistance on a bigger one.
+// exits are always checked on 5M candles.
+private fun simulate(zones: List<C>, zoneSecs: Long, entries: List<C>, secs: Long,
+                     m5: List<C>): String {
     val r2 = mutableListOf<Double>()
     val r3 = mutableListOf<Double>()
+    var feeSum = 0.0
+    var count = 0
     var b = 0
-    for (k in 29 until m5.size) {
-        val c = m5[k - 1]
-        val d = m5[k]
-        while (b < m15.size && m15[b].t + 900 <= d.t + 300) b++
+    for (k in 29 until entries.size) {
+        val c = entries[k - 1]
+        val d = entries[k]
+        val closeTime = d.t + secs
+        while (b < zones.size && zones[b].t + zoneSecs <= closeTime) b++
         if (b < 60) continue
-        val zone = m15.subList(b - 52, b - 4)
+        val zone = zones.subList(b - 52, b - 4)
         val sup = zone.minOf { it.l }
         val res = zone.maxOf { it.h }
-        val atr = m5.subList(k - 13, k + 1).map { it.h - it.l }.average()
-        val avgVol = m5.subList(k - 21, k - 1).map { it.v }.average()
+        val atr = entries.subList(k - 13, k + 1).map { it.h - it.l }.average()
+        val avgVol = entries.subList(k - 21, k - 1).map { it.v }.average()
         val range = max(c.h - c.l, 1e-12)
         val long = c.l <= sup + 0.2 * atr && c.c > sup &&
             (min(c.o, c.c) - c.l) / range >= 0.4 && d.c > c.h
@@ -132,9 +135,13 @@ private fun backtest(symbol: String): String {
         val stop = if (long) c.l - 0.1 * atr else c.h + 0.1 * atr
         val risk = abs(d.c - stop)
         if (risk <= 0 || risk > 4 * atr) continue
+        feeSum += FEE * 2 * d.c / risk
+        count++
+        var start = m5.binarySearchBy(closeTime) { it.t }
+        if (start < 0) start = -start - 1
         for ((rr, results) in listOf(2 to r2, 3 to r3)) {
             val target = if (long) d.c + rr * risk else d.c - rr * risk
-            for (j in k + 1 until m5.size) {
+            for (j in start until m5.size) {
                 val x = m5[j]
                 val lost = if (long) x.l <= stop else x.h >= stop  // stop checked first
                 val won = if (long) x.h >= target else x.l <= target
@@ -159,7 +166,17 @@ private fun backtest(symbol: String): String {
             "  Total ${"%.1f".format(x.sum())}R (1st ${"%.1f".format(x.take(half).sum())}, " +
             "2nd ${"%.1f".format(x.drop(half).sum())})\n  Lagataar loss: $worst"
     }
-    return "$symbol, $DAYS din, fees ke baad\n${line("2R target", r2)}\n${line("3R target", r3)}"
+    val fee = if (count == 0) "" else "\nFees lagbhag ${"%.2f".format(feeSum / count)}R per trade"
+    return "${line("2R", r2)}\n${line("3R", r3)}$fee"
+}
+
+private fun backtest(symbol: String): String {
+    val h1 = Api.history(symbol, "1h", 3600, DAYS)
+    val m15 = Api.history(symbol, "15m", 900, DAYS)
+    val m5 = Api.history(symbol, "5m", 300, DAYS)
+    return "$symbol, $DAYS din, fees ke baad\n\n" +
+        "[A] 5M entry + 15M zone\n${simulate(m15, 900, m5, 300, m5)}\n\n" +
+        "[B] 15M entry + 1H zone\n${simulate(h1, 3600, m15, 900, m5)}"
 }
 
 private fun runBacktest() {
@@ -344,7 +361,7 @@ class MainActivity : Activity() {
         }
         box.addView(button)
         val test = Button(this)
-        test.text = "BACKTEST (90 din)"
+        test.text = "BACKTEST (180 din)"
         test.setOnClickListener { runBacktest() }
         box.addView(test)
         if (Store.backtest.isNotBlank()) card(Store.backtest, Color.CYAN)
@@ -377,4 +394,3 @@ class MainActivity : Activity() {
     override fun onResume() { super.onResume(); tick.run() }
     override fun onPause() { super.onPause(); handler.removeCallbacks(tick) }
 }
-

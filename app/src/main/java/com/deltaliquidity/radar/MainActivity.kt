@@ -31,6 +31,8 @@ object Store {
     @Volatile var status = "Starting..."
     @Volatile var watch = listOf<String>()
     var signals = ""
+    @Volatile var backtest = ""
+    @Volatile var testing = false
     val trades = mutableMapOf<String, LinkedHashMap<String, T>>()
 }
 
@@ -61,6 +63,23 @@ private object Api {
         }.filter { it.t + secs <= now }.sortedBy { it.t }
     }
 
+    fun history(s: String, res: String, secs: Long, days: Int): List<C> {
+        val now = System.currentTimeMillis() / 1000
+        var start = now - days * 86400L
+        val out = mutableListOf<C>()
+        while (start < now) {
+            val end = min(start + secs * 1000, now)
+            val root = get("/v2/history/candles?resolution=$res&symbol=$s&start=$start&end=$end")
+            out += list(root.optJSONArray("result")).map {
+                C(it.getLong("time"), num(it, "open"), num(it, "high"), num(it, "low"),
+                    num(it, "close"), num(it, "volume"))
+            }
+            start = end
+            Thread.sleep(200)
+        }
+        return out.filter { it.t + secs <= now }.distinctBy { it.t }.sortedBy { it.t }
+    }
+
     fun collect(s: String) {
         val root = get("/v2/trades/$s")
         val arr = root.optJSONArray("result")
@@ -83,6 +102,80 @@ private object Api {
 
 private fun f(v: Double) = String.format(Locale.US, "%.6g", v)
 private fun clock() = SimpleDateFormat("dd MMM HH:mm", Locale.US).format(Date())
+
+private const val DAYS = 90
+private const val FEE = 0.00059  // per side, assumed: 0.05% taker + 18% GST
+
+// same entry rules as the live scanner
+private fun backtest(symbol: String): String {
+    val m15 = Api.history(symbol, "15m", 900, DAYS)
+    val m5 = Api.history(symbol, "5m", 300, DAYS)
+    val r2 = mutableListOf<Double>()
+    val r3 = mutableListOf<Double>()
+    var b = 0
+    for (k in 29 until m5.size) {
+        val c = m5[k - 1]
+        val d = m5[k]
+        while (b < m15.size && m15[b].t + 900 <= d.t + 300) b++
+        if (b < 60) continue
+        val zone = m15.subList(b - 52, b - 4)
+        val sup = zone.minOf { it.l }
+        val res = zone.maxOf { it.h }
+        val atr = m5.subList(k - 13, k + 1).map { it.h - it.l }.average()
+        val avgVol = m5.subList(k - 21, k - 1).map { it.v }.average()
+        val range = max(c.h - c.l, 1e-12)
+        val long = c.l <= sup + 0.2 * atr && c.c > sup &&
+            (min(c.o, c.c) - c.l) / range >= 0.4 && d.c > c.h
+        val short = c.h >= res - 0.2 * atr && c.c < res &&
+            (c.h - max(c.o, c.c)) / range >= 0.4 && d.c < c.l
+        if ((!long && !short) || c.v / max(avgVol, 1e-12) < 1.8) continue
+        val stop = if (long) c.l - 0.1 * atr else c.h + 0.1 * atr
+        val risk = abs(d.c - stop)
+        if (risk <= 0 || risk > 4 * atr) continue
+        for ((rr, results) in listOf(2 to r2, 3 to r3)) {
+            val target = if (long) d.c + rr * risk else d.c - rr * risk
+            for (j in k + 1 until m5.size) {
+                val x = m5[j]
+                val lost = if (long) x.l <= stop else x.h >= stop  // stop checked first
+                val won = if (long) x.h >= target else x.l <= target
+                if (lost || won) {
+                    val exit = if (lost) stop else target
+                    results.add((if (lost) -1.0 else rr.toDouble()) - FEE * (d.c + exit) / risk)
+                    break
+                }
+            }
+        }
+    }
+    fun line(name: String, x: List<Double>): String {
+        if (x.isEmpty()) return "$name: koi trade nahi"
+        var streak = 0
+        var worst = 0
+        for (v in x) {
+            streak = if (v < 0) streak + 1 else 0
+            worst = max(worst, streak)
+        }
+        val half = x.size / 2
+        return "$name: ${x.size} trades, win ${x.count { it > 0 } * 100 / x.size}%\n" +
+            "  Total ${"%.1f".format(x.sum())}R (1st ${"%.1f".format(x.take(half).sum())}, " +
+            "2nd ${"%.1f".format(x.drop(half).sum())})\n  Lagataar loss: $worst"
+    }
+    return "$symbol, $DAYS din, fees ke baad\n${line("2R target", r2)}\n${line("3R target", r3)}"
+}
+
+private fun runBacktest() {
+    if (Store.testing) return
+    Store.testing = true
+    thread {
+        var out = ""
+        for (s in listOf("BTCUSD", "ETHUSD")) {
+            Store.backtest = out + "$s test ho raha hai..."
+            out += try { backtest(s) } catch (e: Exception) { "$s error: ${e.message}" }
+            out += "\n\n"
+        }
+        Store.backtest = out.trim()
+        Store.testing = false
+    }
+}
 
 class ScannerService : Service() {
     @Volatile private var running = false
@@ -239,7 +332,7 @@ class MainActivity : Activity() {
     }
 
     private fun draw() {
-        val now = Store.status + Store.signals + Store.watch.joinToString()
+        val now = Store.status + Store.signals + Store.backtest + Store.watch.joinToString()
         if (now == shown) return
         shown = now
         box.removeAllViews()
@@ -250,6 +343,11 @@ class MainActivity : Activity() {
             startForegroundService(Intent(this, ScannerService::class.java).setAction("test"))
         }
         box.addView(button)
+        val test = Button(this)
+        test.text = "BACKTEST (90 din)"
+        test.setOnClickListener { runBacktest() }
+        box.addView(test)
+        if (Store.backtest.isNotBlank()) card(Store.backtest, Color.CYAN)
         card("SIGNALS (naya sabse upar)", Color.YELLOW)
         if (Store.signals.isBlank()) card("Abhi koi signal nahi")
         Store.signals.split("\n\n").filter { it.isNotBlank() }.take(15).forEach {

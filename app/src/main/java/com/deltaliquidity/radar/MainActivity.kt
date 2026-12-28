@@ -194,6 +194,100 @@ private fun runBacktest() {
     }
 }
 
+// 4H breakout: enter on a close beyond 20 candles, first stop 2 ATR,
+// then trail at the 10-candle low (long) or high (short).
+private const val LONG_DAYS = 730
+
+private class Trade(val entryTime: Long, val exitTime: Long, val r: Double)
+
+private fun breakout(c: List<C>): List<Trade> {
+    val out = mutableListOf<Trade>()
+    var dir = 0
+    var entry = 0.0
+    var stop = 0.0
+    var risk = 0.0
+    var entryTime = 0L
+    for (i in 20 until c.size) {
+        val x = c[i]
+        if (dir != 0) {
+            val last = c.subList(i - 10, i)
+            stop = if (dir > 0) max(stop, last.minOf { it.l }) else min(stop, last.maxOf { it.h })
+            if (if (dir > 0) x.l <= stop else x.h >= stop) {
+                val exit = if (dir > 0) min(stop, x.o) else max(stop, x.o)
+                out.add(Trade(entryTime, x.t, (dir * (exit - entry) - FEE * (entry + exit)) / risk))
+                dir = 0
+            }
+            continue
+        }
+        val before = c.subList(i - 20, i)
+        val d = when {
+            x.c > before.maxOf { it.h } -> 1
+            x.c < before.minOf { it.l } -> -1
+            else -> 0
+        }
+        val atr = c.subList(i - 13, i + 1).map { it.h - it.l }.average()
+        if (d == 0 || atr <= 0) continue
+        dir = d
+        entry = x.c
+        risk = 2 * atr
+        stop = x.c - d * risk
+        entryTime = x.t
+    }
+    return out
+}
+
+private fun sum(t: List<Trade>) = "%.1f".format(t.sumOf { it.r })
+
+private fun runBreakout() {
+    if (Store.testing) return
+    Store.testing = true
+    thread {
+        val all = mutableListOf<Trade>()
+        val lines = StringBuilder()
+        var plus = 0
+        var tested = 0
+        try {
+            val coins = Api.coins()
+            coins.forEachIndexed { i, s ->
+                Store.backtest = "4H test: ${i + 1}/${coins.size} $s ..."
+                try {
+                    val t = breakout(Api.history(s, "4h", 14400, LONG_DAYS))
+                    all += t
+                    tested++
+                    if (t.sumOf { it.r } > 0) plus++
+                    lines.append("$s: ${t.size} trades, ${sum(t)}R\n")
+                } catch (e: Exception) {
+                    lines.append("$s: error\n")
+                }
+            }
+            val byEntry = all.sortedBy { it.entryTime }
+            val half = byEntry.size / 2
+            var total = 0.0
+            var peak = 0.0
+            var drop = 0.0
+            for (t in all.sortedBy { it.exitTime }) {
+                total += t.r
+                peak = max(peak, total)
+                drop = max(drop, peak - total)
+            }
+            val wins = all.filter { it.r > 0 }
+            val losses = all.filter { it.r <= 0 }
+            val avgWin = if (wins.isEmpty()) 0.0 else wins.sumOf { it.r } / wins.size
+            val avgLoss = if (losses.isEmpty()) 0.0 else losses.sumOf { it.r } / losses.size
+            Store.backtest = "4H BREAKOUT, 2 saal tak, fees ke baad\n" +
+                "Trades ${all.size}, win ${if (all.isEmpty()) 0 else wins.size * 100 / all.size}%\n" +
+                "Avg win ${"%.2f".format(avgWin)}R, avg loss ${"%.2f".format(avgLoss)}R\n" +
+                "TOTAL ${sum(all)}R\n" +
+                "Purana half ${sum(byEntry.take(half))}R, naya half ${sum(byEntry.drop(half))}R\n" +
+                "Sabse badi girawat ${"%.1f".format(drop)}R\n" +
+                "Plus wale coins $plus/$tested\n\n" + lines.toString().trim()
+        } catch (e: Exception) {
+            Store.backtest = "4H test error: ${e.message}"
+        }
+        Store.testing = false
+    }
+}
+
 class ScannerService : Service() {
     @Volatile private var running = false
     private var lock: PowerManager.WakeLock? = null
@@ -364,6 +458,10 @@ class MainActivity : Activity() {
         test.text = "BACKTEST (180 din)"
         test.setOnClickListener { runBacktest() }
         box.addView(test)
+        val four = Button(this)
+        four.text = "BACKTEST 4H (20 coins)"
+        four.setOnClickListener { runBreakout() }
+        box.addView(four)
         if (Store.backtest.isNotBlank()) card(Store.backtest, Color.CYAN)
         card("SIGNALS (naya sabse upar)", Color.YELLOW)
         if (Store.signals.isBlank()) card("Abhi koi signal nahi")

@@ -279,3 +279,4 @@ class MainActivity : Activity() {
     override fun onResume() { super.onResume(); tick.run() }
     override fun onPause() { super.onPause(); handler.removeCallbacks(tick) }
 }
+
